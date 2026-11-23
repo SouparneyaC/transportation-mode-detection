@@ -1,0 +1,19 @@
+# data: not redistributed, see docs/data.md
+data/
+
+# fetched at run time (R/hofa.R)
+.cache/
+
+# R and knitr artifacts
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+report/report_cache/
+report/*_files/
+report/*.tex
+report/*.knit.md
+Rplots.pdf
+
+# macOS
+.DS_Store

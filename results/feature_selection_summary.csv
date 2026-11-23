@@ -1,0 +1,7 @@
+"method","value"
+"Boruta confirmed",36
+"Boruta tentative",0
+"Boruta rejected",0
+"Multinomial LASSO kept at lambda.min",30
+"RFE peak (features)",14
+"RFE peak (OOB accuracy)",0.9531

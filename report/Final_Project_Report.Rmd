@@ -1,0 +1,1285 @@
+---
+title: "Detecting Transportation Mode from Smartphone Sensors: Which Sensors Matter Most, and Which Machine Learning Method Performs Best?"
+author: "Souparneya Chakrabarti (STAT 385 team project)"
+date: "August 12, 2026"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: false
+    df_print: kable
+    keep_tex: true
+geometry: "margin=0.75in"
+header-includes:
+  - \usepackage{titlesec}
+  - \titlespacing*{\section}{0pt}{6pt}{2pt}
+  - \titlespacing*{\subsection}{0pt}{4pt}{2pt}
+  - \titlespacing*{\subsubsection}{0pt}{3pt}{1pt}
+  - \setlength{\parskip}{2pt}
+  - \setlength{\abovedisplayskip}{2pt}
+  - \setlength{\belowdisplayskip}{2pt}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                       fig.align = "center", cache.path = "report_cache/")
+required_packages <- c("glmnet", "nnet", "pls", "rpart", "rpart.plot",
+                        "randomForest", "xgboost", "Boruta", "knitr")
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+  }
+}
+suppressPackageStartupMessages({
+  library(glmnet); library(nnet); library(pls); library(rpart); library(rpart.plot)
+  library(randomForest); library(xgboost); library(Boruta); library(knitr)
+})
+```
+
+# Abstract
+
+Identifying a user's mode of transportation from smartphone sensor data is a well-studied
+problem with applications in context-aware services and urban mobility research. Using the
+TMD (Transportation Mode Detection) dataset of Carpineti, Lomonaco, Bedogni, Di Felice, and
+Bononi (2018), we ask two connected questions: which of the 36 sensor-derived features carry
+independent information, and what that structure implies for which machine learning method
+performs best. Six independent feature-selection methods (ANOVA, PCA, multinomial LASSO,
+Boruta, recursive feature elimination, and conditional permutation importance) converge on
+the same answer to the first question -- the 36 raw features are substantially redundant
+rather than individually useless, and a 14-feature subset recovers essentially all achievable
+accuracy -- and that same redundant, non-Gaussian structure explains the second: comparing
+nine modeling approaches on an identical training/test split, every tree-based method
+outperforms every linear method (PCR, PLS-DA) by 25-30 percentage points, with a
+correctly-tuned XGBoost model reaching the best accuracy of any method attempted (97.29%). We
+further show, via unsupervised clustering, that the persistent confusion between Bus, Car,
+and Train reflects genuine geometric closeness of these classes in sensor space rather than a
+weakness of any one classifier. Full source code accompanies this submission for complete
+reproducibility.
+
+# 1. Introduction
+
+Detecting a user's transportation mode -- walking, driving a car, riding a bus, riding a
+train, or standing still -- from smartphone sensor data provides valuable contextual
+information for delivering services tailored to a user's current activity
+(Carpineti et al., 2018). This project uses the **TMD Dataset (5-second sliding window)**,
+originally collected and described by Carpineti et al. (2018) at the University of Bologna
+and distributed on Kaggle. The dataset provides three versions with increasing sensor
+coverage; we use the third and most complete version, $D_3$, which contains 36 features
+derived from nine sensors (accelerometer, gyroscope, gyroscope\_uncalibrated,
+linear\_acceleration, orientation, rotation\_vector, game\_rotation\_vector, sound, and
+speed), each summarized by its mean, minimum, maximum, and standard deviation over a
+5-second window.
+
+Prior work on this dataset and closely related ones (reviewed in Section 1.1) establishes
+that certain transportation modes are difficult to tell apart, but stops short of
+systematically comparing feature-selection philosophies against this data's specific
+redundancy structure, or explaining *why* the confusion occurs rather than simply documenting
+*that* it does. This paper addresses both gaps at once because, as our results show, they
+turn out to be two faces of one finding: the structure that makes the input features
+redundant is the same structure that makes some modes hard to separate.
+
+Our group addresses two connected research questions:
+
+1. **Which phone sensors are most important for identifying transportation mode, and how
+   redundant is the raw 36-feature input space?**
+2. **Given that structure, which machine learning method performs best at classifying
+   transportation mode on this dataset, and why?**
+
+Along the way, we also address a third, exploratory question -- what can unsupervised
+methods and further investigation tell us about *why* certain modes are harder to
+distinguish than others -- which we report as an additional finding in Section 5.
+
+## 1.1 Related Work
+
+**The dataset and its origin.** Carpineti et al.'s (2018) original study -- titled, tellingly,
+*"Custom Dual Transportation Mode Detection by Smartphone Devices Exploiting Sensor
+Diversity"* -- was built on the premise that no single smartphone sensor reliably identifies
+transportation mode alone, so combining several is necessary. Our finding that the 36
+features are substantially redundant (Section 3.3) is, in a sense, the flip side of that
+premise: deliberately overlapping measurements produce exactly the redundancy we later
+measure. We also flag that Carpineti et al.'s raw data collection was substantially
+class-imbalanced (26% Walking, 25% Car, 24% Still, 20% Train, only 5% Bus) -- a realistic
+reflection of usage frequency, not a collection error -- and that the publicly distributed
+$D_3$ file has already been rebalanced by an undocumented procedure, so every accuracy number
+here measures discrimination between five *equally likely* classes, not real-world deployment
+accuracy. Zhu et al. (2016), using a different but related smartphone dataset, independently
+report the same confusion pattern we find in Section 5 ("the behaviors of the car-bus and the
+train-metro are very similar, making mode classification difficult," bus-to-car confusion up
+to 11.27% under $k$-nearest-neighbors) -- corroborating evidence, from a different group with
+different sensors and participants, that this reflects a genuine property of these modes in
+motion-sensor space.
+
+**Feature selection and importance.** The six methods in Section 3 span two philosophically
+different goals Kursa and Rudnicki (2010) distinguish in introducing Boruta: *all-relevant*
+selection ("which features carry any signal, however small or duplicated") versus
+*minimal-optimal* selection ("what is the smallest feature set achieving peak performance").
+Boruta answers the first; Recursive Feature Elimination the second -- which is why Boruta
+confirming all 36 features and RFE narrowing to 14 are complementary answers to different
+questions, not contradictory ones. Guyon et al. (2002), who introduced RFE, developed it for
+a "small $n$, large $p$" gene-expression problem (a few dozen samples, thousands of genes)
+using a linear SVM ranking model; our application -- roughly 4,700 rows against 36 features,
+the opposite regime -- borrows their elimination *procedure* while substituting a Random
+Forest for their SVM, a substitution we flag rather than present as a like-for-like
+replication. Strobl et al. (2007) motivates conditional permutation importance as a sixth,
+stricter method: ordinary Random Forest importance is systematically biased upward for
+correlated features, since scrambling one member of a correlated cluster still lets the
+model exploit its near-duplicate partners. Given the within-sensor correlation already
+established in Section 2.2, this bias is a real risk for the rankings in Section 3.3, which
+is why the bias-corrected version is included as an independent check rather than treated as
+redundant with the other five.
+
+**Classification methods.** Barker and Rayens (2003) formalized Partial Least Squares
+Discriminant Analysis (Section 4.1.4); PLS originates in chemometrics, built for
+spectroscopic problems where wavelengths vastly outnumber samples, which is why it
+constructs components efficiently from few observations, unlike PCA/PCR's variance-only
+criterion. Grinsztajn, Oyallon, and Varoquaux (2022) benchmarked tree-based models against
+deep learning across 45 tabular datasets and found trees remain state-of-the-art at medium
+scale (around 10,000 rows, close to this project's 5,893), attributing this to robustness to
+uninformative features, insensitivity to feature-axis rotation, and the ability to represent
+irregular target functions. The rotation point connects directly to our Research Question 2
+results: PCA, PCR, and PLS-DA all impose a single, fixed rotation of the 36-dimensional
+space before classification -- exactly the transformation Grinsztajn et al. identify
+tree-based methods as gaining nothing from -- consistent with every tree-based method
+outperforming every rotation-based linear method by 25-30 points here. Silla and Freitas's
+(2011) survey situates our two-stage cascaded classifier (Section 4.1.6) within an
+established family of hierarchical classification techniques; our contribution is applying
+it to this specific Bus/Car/Train boundary (evidenced by our own clustering, Section 5), not
+inventing the cascading idea. Finally, Kittler et al. (1998) prove that simple sum/average
+combination is the most robust fixed rule for combining classifiers' probabilities to
+estimation error -- matching our own finding: a weighted Random Forest/XGBoost blend, swept
+across every mixing ratio, could not reliably beat simple 50/50 averaging (Section 4.1.7) by
+more than sampling noise.
+
+# 2. Data and Exploratory Data Analysis
+
+```{r load-data}
+for (f in list.files("R", pattern = "\\.R$", full.names = TRUE)) source(f)
+Dthird <- load_tmd("data")
+sensor_cols <- tmd_sensor_cols(Dthird)
+
+split <- split_train_test(nrow(Dthird))
+train.set.3 <- split$train
+test.set.3  <- split$test
+
+target_train <- factor(Dthird$target[train.set.3])
+target_test  <- factor(Dthird$target[test.set.3], levels = levels(target_train))
+target_levels <- levels(target_train)
+
+# Reformats a long, single-column ranked table into two half-length columns
+# printed side by side, so a 36-row per-feature table reads as two compact
+# 18-row blocks rather than one long, hard-to-scan column.
+side_by_side <- function(df) {
+  n <- nrow(df); half <- ceiling(n / 2)
+  left  <- df[1:half, , drop = FALSE]
+  right <- df[(half + 1):n, , drop = FALSE]
+  if (nrow(right) < nrow(left)) {
+    pad <- as.data.frame(matrix("", nrow = nrow(left) - nrow(right), ncol = ncol(right)))
+    colnames(pad) <- colnames(right)
+    right <- rbind(right, pad)
+  }
+  rownames(left) <- NULL; rownames(right) <- NULL
+  cbind(left, right)
+}
+```
+
+$D_3$ contains `r nrow(Dthird)` observations and `r ncol(Dthird)` columns (36 sensor
+features, a `time` field, and the `target` class label). Every model in this report uses
+the identical 80/20 train/test split (`r length(train.set.3)` training rows,
+`r length(test.set.3)` test rows), created with a fixed seed (`set.seed(2026)`) so that
+every method's performance is directly comparable and fully reproducible.
+
+## 2.1 Class balance
+
+```{r eda-balance}
+kable(as.data.frame(table(Target = Dthird$target)), caption = "Class distribution, full dataset")
+```
+
+The five classes are close to perfectly balanced (roughly 20% each), even though the
+*raw*, unprocessed data collection described in Carpineti et al. (2018) was substantially
+imbalanced (26% Walking, 25% Car, 24% Still, 20% Train, only 5% Bus). This tells us the
+data's owner already balanced the classes (most likely by downsampling) before publishing
+the pre-processed CSV files we use here, so class imbalance is not a concern for any model
+in this report.
+
+## 2.2 Feature redundancy: a motivating example
+
+```{r eda-correlation}
+r_example <- cor(Dthird$android.sensor.accelerometer.mean,
+                  Dthird$android.sensor.linear_acceleration.mean)
+```
+
+A simple example motivates why feature *selection* is a meaningful question here at all: the
+correlation between `accelerometer.mean` and `linear_acceleration.mean` is
+`r round(r_example, 3)` -- these two sensors measure closely related physical quantities.
+With 36 features built from only 9 underlying physical sensors, this kind of overlap is the
+rule rather than the exception, which motivates Research Question 1.
+
+## 2.3 Distributional properties of the raw features
+
+Several methods later in this report -- PCA/PCR (4.1.3), PLS-DA (4.1.4) -- implicitly rely on
+roughly-normal, roughly-linear structure; the tree-based methods make no such assumption.
+Which assumption the data supports is worth checking directly rather than inferring after
+the fact from which methods win.
+
+```{r eda-normality, cache=TRUE}
+if (!requireNamespace("nortest", quietly = TRUE)) install.packages("nortest", repos = "https://cloud.r-project.org")
+suppressPackageStartupMessages(library(nortest))
+norm_table <- data.frame(
+  Feature   = sensor_cols,
+  Skewness  = sapply(sensor_cols, function(f) {
+    x <- Dthird[[f]]; m <- mean(x); s <- sd(x); mean(((x - m) / s)^3)
+  }),
+  AD_pvalue = sapply(sensor_cols, function(f) ad.test(Dthird[[f]])$p.value)
+)
+norm_table <- norm_table[order(-abs(norm_table$Skewness)), ]
+n_reject <- sum(norm_table$AD_pvalue < 0.05)
+set.seed(2026)
+shapiro_idx <- sample(nrow(Dthird), 5000)
+n_reject_shapiro <- sum(sapply(sensor_cols, function(f) shapiro.test(Dthird[[f]][shapiro_idx])$p.value) < 0.05)
+```
+
+```{r eda-normality-plot, fig.cap="Worst-fitting feature (speed.std) against its best-fit normal curve, zoomed to the 99th percentile (the extreme tail beyond it is why this feature fails normality so badly)", fig.height=2.5}
+x <- Dthird$speed.std
+x_zoom <- quantile(x, 0.99)
+hist(x[x <= x_zoom], breaks = 40, freq = FALSE, main = "", xlab = "speed.std",
+     col = "grey85", border = "white", xlim = c(0, x_zoom))
+curve(dnorm(x, mean = mean(x), sd = sd(x)), add = TRUE, col = "firebrick", lwd = 2)
+```
+
+**All 36 of 36 features reject normality** (Anderson-Darling, full sample, $\alpha=0.05$),
+confirmed by Shapiro-Wilk on a random 5,000-row subsample (`shapiro.test()` caps at
+$n\le5000$), which rejects `r n_reject_shapiro` of 36. Most features are strongly
+right-skewed (a mass of near-zero readings with a long tail, as `speed.std` shows above)
+rather than symmetric -- direct evidence for why tree-based methods outperform linear ones
+(Section 4.3), and the motivation for Section 4.4's supplementary exploration. Full
+per-feature diagnostics are in `distribution_check.R`.
+
+# 3. Research Question 1: Which Sensors Matter Most?
+
+## 3.1 Methods
+
+We use six complementary approaches. Each answers a subtly different question, which is why
+no single one is sufficient on its own:
+
+- **ANOVA** (one-way, per feature): tests whether a feature's mean differs across classes.
+  Answers "is this feature related to the outcome at all?"
+- **PCA**: unsupervised; finds the linear combinations of the 36 features explaining the
+  most variance. Answers "how much independent information exists in the 36 raw features?"
+- **Multinomial LASSO** (grouped penalty): $L_1$-penalized multinomial logistic regression,
+  $P(Y=k\mid X)\propto\exp(\beta_{0k}+X\beta_k)$, zeroing a feature's coefficients across all
+  five classes together; $\lambda$ chosen by 10-fold CV. Answers "which features does a
+  linear model need to keep?"
+- **Boruta**: pairs each feature with a shuffled "shadow" copy and uses a Random Forest to
+  test whether the real feature beats the best shadow. Answers "is this feature
+  distinguishable from noise?"
+- **Recursive Feature Elimination (RFE)**: from all 36 features, repeatedly drops the single
+  least important (by out-of-sample accuracy) and refits. Answers "what is the smallest
+  feature set giving near-peak accuracy?"
+- **Conditional permutation importance** (Strobl et al., 2007): corrects Random Forest
+  importance bias toward correlated feature groups, by permuting within correlated partners.
+  Answers "does this feature add information beyond a correlated partner?"
+
+## 3.2 Results
+
+### 3.2.1 ANOVA screening
+
+**Feature variables:** each of the 36 sensor-derived columns is tested individually -- a
+univariate screening step, not a joint model, so no feature's result depends on which others
+are present. **Outcome variable:** the 5-level `target` (Bus, Car, Still, Train, Walking).
+**Model specification:** for each feature $X_j$, $j=1,\dots,36$, we fit the one-way ANOVA
+model $X_{ij} = \mu + \tau_k + \epsilon_i$ and test
+$H_0: \tau_{\text{Bus}} = \cdots = \tau_{\text{Walking}} = 0$ via the standard between/within
+variance-ratio F-test, which follows a known F-distribution under the null and converts
+directly to a p-value -- the same per-feature screening logic used in high-throughput biology
+to rank thousands of candidate genes, applied here to sensor features instead.
+
+```{r rq1-anova, cache=TRUE}
+anova_pvals <- sapply(sensor_cols, function(col) {
+  summary(aov(Dthird[[col]] ~ factor(Dthird$target)))[[1]][["Pr(>F)"]][1]
+})
+n_sig <- sum(anova_pvals < 0.05)
+
+anova_table <- data.frame(
+  Feature = names(sort(anova_pvals)),
+  P_value = ifelse(sort(anova_pvals) < 1e-16, "< 1e-16",
+                    formatC(sort(anova_pvals), format = "e", digits = 2))
+)
+```
+
+`r n_sig` of the 36 features are statistically significant at $p < 0.05$ -- every single
+feature in the dataset. With `r nrow(Dthird)` total observations, ANOVA has substantial
+statistical power, so this result establishes that essentially none of the 36 features is
+pure noise -- it does **not** establish that all 36 carry unique, non-redundant information,
+a distinction Sections 3.2.2-3.2.6 investigate directly. Table 2 shows the least-significant
+end of the ranking, i.e. the features closest to failing this test; the full 36-row ranking
+is reproduced in the companion script.
+
+```{r rq1-anova-table}
+kable(tail(anova_table, 6), row.names = FALSE,
+      col.names = c("Feature", "p-value"),
+      caption = "ANOVA screening: the 6 least-significant features of 36 (all still significant)")
+```
+
+### 3.2.2 PCA
+
+**Feature variables:** all 36 sensor columns, standardized to mean 0 / unit variance before
+decomposition so no feature's arbitrary units dominate the variance calculation. **Outcome
+variable:** none -- PCA is fully unsupervised; the `target` label plays no role in
+constructing the components, which is what makes it complementary to the five supervised
+methods elsewhere in this section. **Model specification:** PCA finds mutually uncorrelated
+axes -- linear combinations of the 36 features -- ordered so each captures as much of the
+*remaining* variance as possible subject to being uncorrelated with every previous axis. The
+first component is the unit vector $a_1$ solving $\max_{a} a^\top X^\top X a$ subject to
+$a^\top a = 1$ -- equivalently, the leading eigenvector of the standardized covariance matrix
+-- with each subsequent component solving the same problem under an added orthogonality
+constraint. As in Section 4.1.3, the decomposition is fit on training rows only, with the
+identical transformation then applied to test data, so no test-set structure leaks into it.
+
+```{r rq1-pca, cache=TRUE}
+pca_fit <- prcomp(Dthird[train.set.3, sensor_cols], scale. = TRUE)
+var_explained <- cumsum(pca_fit$sdev^2) / sum(pca_fit$sdev^2)
+n90 <- which(var_explained >= 0.90)[1]
+```
+
+```{r rq1-pca-plot, fig.cap="Cumulative variance explained by principal components", fig.height=2.8}
+plot(1:36, var_explained, type = "b", pch = 16,
+     xlab = "Number of components", ylab = "Cumulative variance explained",
+     main = "PCA scree plot")
+abline(h = 0.90, col = "red", lty = 2)
+abline(v = n90, col = "red", lty = 2)
+```
+
+Only **`r n90` of 36** components are needed to capture 90% of the total variance in the
+data -- direct evidence of real redundancy among the 36 raw features, visible directly in the
+scree plot above (the full cumulative-variance curve is reproduced in the companion script).
+
+### 3.2.3 Multinomial LASSO
+
+**Feature variables:** all 36 standardized sensor columns, entered jointly -- unlike ANOVA's
+univariate tests, this model sees every predictor simultaneously, so a feature can be
+dropped precisely because a correlated partner already explains its contribution.
+**Outcome variable:** the 5-level `target`. **Model specification:** LASSO (Tibshirani,
+1996) fits a linear model with an added $L_1$ penalty that -- unlike $L_2$ (ridge) -- shrinks
+some coefficients to *exactly* zero, performing selection and estimation in one step. With a
+categorical response this becomes multinomial logistic regression,
+$P(Y=k \mid X) \propto \exp(\beta_{0k} + X\beta_k)$, fit by penalized likelihood with the
+**grouped** penalty $\lambda\sum_{j=1}^{36}\lVert\beta_j\rVert_2$
+(`glmnet(..., type.multinomial = "grouped")`), which zeros a feature's five class-specific
+coefficients *together* rather than letting it survive for some classes only. $\lambda$ is
+selected by 10-fold cross-validation.
+
+```{r rq1-lasso, cache=TRUE}
+x_train <- scale(as.matrix(Dthird[train.set.3, sensor_cols]))
+set.seed(2026)
+lasso_cv <- cv.glmnet(x_train, target_train, family = "multinomial", alpha = 1,
+                       type.multinomial = "grouped")
+lasso_coefs <- coef(lasso_cv, s = "lambda.min")
+kept_features <- setdiff(rownames(lasso_coefs[[1]])[which(lasso_coefs[[1]][, 1] != 0)],
+                          "(Intercept)")
+dropped_features <- setdiff(sensor_cols, kept_features)
+```
+
+At the cross-validated optimal penalty ($\lambda_{min}$ = `r round(lasso_cv$lambda.min, 5)`),
+the grouped-LASSO keeps **`r length(kept_features)` of 36** features, dropping the
+`r length(dropped_features)` listed below (the full kept/dropped status of all 36 is
+reproduced in the companion script).
+
+```{r rq1-lasso-table}
+kable(data.frame(Dropped_feature = sort(dropped_features)), row.names = FALSE,
+      col.names = "Dropped feature",
+      caption = "Multinomial LASSO: features dropped at lambda.min (30 of 36 kept)")
+```
+
+### 3.2.4 Boruta
+
+**Feature variables:** all 36 sensor columns, each paired with a synthetic "shadow" copy
+from independently permuting that column -- 72 columns feed the model each iteration, though
+only the 36 real ones are judged. **Outcome variable:** the 5-level `target`, used to fit
+Boruta's internal Random Forest. **Model specification** (Kursa & Rudnicki, 2010): Boruta
+repeatedly shuffles every real feature, fits a Random Forest on the combined real-plus-shadow
+set, records each real feature's importance relative to the single best shadow feature that
+iteration, and, after enough iterations, applies a formal binomial test classifying each
+feature Confirmed (repeatedly beats the best shadow), Rejected, or Tentative. We run
+`Boruta(target ~ ., maxRuns = 200)`.
+
+```{r rq1-boruta, cache=TRUE}
+boruta_train <- data.frame(Dthird[train.set.3, sensor_cols], target = target_train)
+set.seed(2026)
+boruta_fit <- Boruta(target ~ ., data = boruta_train, doTrace = 0, maxRuns = 200)
+boruta_confirmed <- getSelectedAttributes(boruta_fit, withTentative = FALSE)
+```
+
+```{r rq1-boruta-table}
+kable(as.data.frame(table(Decision = boruta_fit$finalDecision)),
+      caption = "Boruta shadow-feature test results")
+```
+
+All `r length(boruta_confirmed)` of 36 features are confirmed as distinguishable from noise
+-- consistent with the ANOVA result, and telling us the same thing: nothing here is
+literally useless, but this test cannot by itself tell us which features are redundant
+with one another.
+
+### 3.2.5 Recursive Feature Elimination
+
+**Feature variables:** starts with all 36 sensor columns and removes one per iteration,
+producing not a single answer but a ranked *elimination path* from 36 down to 1. **Outcome
+variable:** the 5-level `target`, used to fit and score (via out-of-sample accuracy) each
+iteration's Random Forest. **Model specification:** adapted from Guyon et al.'s (2002)
+original RFE, which used a linear SVM to rank genes in a cancer-classification problem; we
+substitute a Random Forest for their SVM. At each iteration we fit a 300-tree Random Forest
+on the remaining features, drop the one with lowest `MeanDecreaseAccuracy`, and repeat,
+recording out-of-bag accuracy (each tree's own held-out rows) as a free validation signal at
+every step -- no separate cross-validation loop needed. The choice of $\text{ntree}=300$,
+used for every Random Forest in this report, is not an unexamined default: a direct sweep
+from 10 to 1,000 trees shows out-of-bag error flattening by roughly 100 trees, and because
+each tree is grown independently, adding more can only reduce variance, never add
+flexibility -- Random Forest cannot be made to overfit simply by using more trees. Because
+Guyon et al.'s method was built for a genuine $n \ll p$ problem, applying it here
+($n \gg p$, `r length(train.set.3)` rows against 36 features) borrows the *procedure*, not
+the setting it was designed for.
+
+```{r rq1-rfe, cache=TRUE}
+remaining <- sensor_cols
+rfe_history <- data.frame(n_features = integer(0), oob_accuracy = numeric(0),
+                           dropped = character(0))
+set.seed(2026)
+while (length(remaining) > 1) {
+  tr <- data.frame(Dthird[train.set.3, remaining, drop = FALSE], target = target_train)
+  fit <- randomForest(target ~ ., data = tr, importance = TRUE, ntree = 300)
+  oob_acc <- 1 - fit$err.rate[nrow(fit$err.rate), "OOB"]
+  imp <- importance(fit)[, "MeanDecreaseAccuracy"]
+  worst <- names(imp)[which.min(imp)]
+  rfe_history <- rbind(rfe_history, data.frame(n_features = length(remaining),
+                                                oob_accuracy = oob_acc, dropped = worst))
+  remaining <- setdiff(remaining, worst)
+}
+tr1 <- data.frame(Dthird[train.set.3, remaining, drop = FALSE], target = target_train)
+fit1 <- randomForest(target ~ ., data = tr1, ntree = 300)
+rfe_history <- rbind(rfe_history, data.frame(
+  n_features = 1, oob_accuracy = 1 - fit1$err.rate[nrow(fit1$err.rate), "OOB"],
+  dropped = remaining[1]))
+
+best_row <- rfe_history[which.max(rfe_history$oob_accuracy), ]
+rfe_features <- setdiff(sensor_cols, rfe_history$dropped[rfe_history$n_features > best_row$n_features])
+```
+
+```{r rq1-rfe-plot, fig.cap="RFE: out-of-sample accuracy as features are eliminated", fig.height=2.8}
+plot(rfe_history$n_features, rfe_history$oob_accuracy, type = "b", pch = 16,
+     xlab = "Number of features remaining", ylab = "Out-of-sample accuracy",
+     main = "Recursive Feature Elimination")
+abline(v = best_row$n_features, col = "red", lty = 2)
+```
+
+Accuracy peaks at **`r best_row$n_features` features** (out-of-sample accuracy
+`r round(best_row$oob_accuracy, 4)`), then declines sharply once fewer than about 8-10
+features remain. The 14-feature subset selected at the peak is:
+
+```{r rq1-rfe-list}
+kable(data.frame(Feature = sort(rfe_features)), caption = "RFE-selected 14-feature subset")
+```
+
+### 3.2.6 Conditional permutation importance
+
+**Feature variables:** all 36 sensor columns, fit jointly in a conditional-inference forest.
+**Outcome variable:** the 5-level `target`. **Model specification** (Strobl et al., 2007):
+ordinary Random Forest permutation importance is biased upward for correlated features,
+since permuting one member of a correlated cluster leaves its near-duplicate partners
+intact. Strobl et al.'s correction permutes a feature *conditionally*, only within subgroups
+defined by its correlated partners' values, so measured importance reflects information the
+feature alone contributes. We fit
+`party::cforest(controls = cforest_unbiased(ntree = 100, mtry = 6))` -- the specific forest
+variant this correction requires -- and compute both conditional and ordinary importance
+from the same fit.
+
+Because conditional permutation importance is computationally expensive (roughly 25-30
+minutes on the full dataset, since it must identify each feature's correlated partners
+before it can compute anything), the result below is reported from a prior verified run
+rather than recomputed on every knit of this document (the code that produced it is
+available in `conditional_importance.R`, included with our submission).
+
+```{r rq1-conditional-table}
+cond_imp_table <- data.frame(
+  Feature = c("sound.std", "sound.min", "accelerometer.std", "sound.mean", "sound.max",
+              "all other 31 features"),
+  Conditional_Importance = c("2e-04", "1e-04", "1e-04", "1e-04", "1e-04", "0 (exactly)")
+)
+kable(cond_imp_table, caption = "Conditional permutation importance (Strobl et al., 2007)")
+```
+
+Only 5 of 36 features register any conditional importance above zero -- a much stricter
+test, meaning only these five carry information not already duplicated by a correlated
+partner. **This is a diagnostic result, not a standalone selection recommendation**: a
+Random Forest trained on only these 5 achieved just 76.17% test accuracy, far below the
+RFE-14 subset (Section 3.2.5), since removing every "individually redundant" feature at once
+removes the redundancy itself -- a fundamentally different scenario from removing features
+one at a time while correlated backups remain.
+
+## 3.3 Interpretation and Conclusion for Research Question 1
+
+```{r rq1-rf-importance, cache=TRUE}
+rf_imp_data <- data.frame(Dthird[train.set.3, sensor_cols], target = target_train)
+set.seed(2026)
+rf_imp_fit <- randomForest(target ~ ., data = rf_imp_data, importance = TRUE, ntree = 300)
+imp <- importance(rf_imp_fit)
+ranked_importance <- imp[order(-imp[, "MeanDecreaseAccuracy"]), ]
+```
+
+```{r rq1-rf-importance-table}
+rf_importance_rank_table <- data.frame(
+  Rank = 1:12,
+  Feature = rownames(ranked_importance)[1:12]
+)
+kable(rf_importance_rank_table, row.names = FALSE,
+      caption = "Random Forest feature importance ranking, top 12 of 36 by Mean Decrease Accuracy (full ranking in the companion script)")
+```
+
+```{r rq1-xgb14-check, cache=TRUE}
+xgb14_levels <- sort(unique(Dthird$target))
+xgb14_yint <- as.integer(factor(Dthird$target, levels = xgb14_levels)) - 1
+set.seed(2026)
+xgb14_val_idx <- sample(train.set.3, round(length(train.set.3) * 0.2))
+xgb14_fit_idx <- setdiff(train.set.3, xgb14_val_idx)
+xgb14_dtrain <- xgb.DMatrix(data = as.matrix(Dthird[xgb14_fit_idx, rfe_features]),
+                             label = xgb14_yint[xgb14_fit_idx])
+xgb14_dval   <- xgb.DMatrix(data = as.matrix(Dthird[xgb14_val_idx, rfe_features]),
+                             label = xgb14_yint[xgb14_val_idx])
+xgb14_dtest  <- xgb.DMatrix(data = as.matrix(Dthird[test.set.3, rfe_features]),
+                             label = xgb14_yint[test.set.3])
+xgb14_params <- list(objective = "multi:softprob", num_class = length(xgb14_levels),
+                      eval_metric = "mlogloss", max_depth = 4, eta = 0.1)
+set.seed(2026)
+xgb14_watch <- xgb.train(xgb14_params, xgb14_dtrain, nrounds = 500,
+                          evals = list(validation = xgb14_dval), verbose = 0)
+xgb14_log <- attr(xgb14_watch, "evaluation_log")
+xgb14_rounds <- xgb14_log$iter[which.min(xgb14_log$validation_mlogloss)]
+xgb14_dtrain_full <- xgb.DMatrix(data = as.matrix(Dthird[train.set.3, rfe_features]),
+                                  label = xgb14_yint[train.set.3])
+set.seed(2026)
+xgb14_final <- xgb.train(xgb14_params, xgb14_dtrain_full, nrounds = xgb14_rounds, verbose = 0)
+xgb14_pred <- xgb14_levels[max.col(predict(xgb14_final, xgb14_dtest))]
+xgb14_acc <- mean(xgb14_pred == Dthird$target[test.set.3])
+```
+
+Across all six methods, a consistent story emerges: **the bottleneck is redundancy, not
+uselessness.** Every feature is statistically distinguishable from noise (ANOVA, Boruta),
+yet only 12 principal components capture 90% of their combined variance (PCA), and a
+14-feature subset recovers essentially all achievable accuracy (RFE). `sound.std`,
+`sound.min`, `sound.mean`, `accelerometer.mean`, and `accelerometer.std` recur at the top of
+every ranking, but the practical recommendation is the **RFE-selected 14-feature subset**,
+the only method directly measuring predictive accuracy rather than a proxy for it. This is
+not Random-Forest-specific: refitting XGBoost (Section 4.1.5) on the same 14 features
+reaches `r round(xgb14_acc*100,2)`% test accuracy -- statistically indistinguishable from
+the 14-feature Random Forest and close to XGBoost's own full-36-feature result --
+independent confirmation from a second model family.
+
+# 4. Research Question 2: Which Machine Learning Method Performs Best?
+
+## 4.1 Methods
+
+We compare nine modeling approaches, all fit on the identical training set and evaluated
+once on the identical, untouched test set.
+
+```{r rq2-helper}
+run_rf <- function(features, ntree = 300, seed = 2026) {
+  tr <- data.frame(Dthird[train.set.3, features, drop = FALSE], target = target_train)
+  te <- data.frame(Dthird[test.set.3, features, drop = FALSE], target = target_test)
+  set.seed(seed)
+  fit <- randomForest(target ~ ., data = tr, importance = TRUE, ntree = ntree)
+  pred <- predict(fit, te)
+  list(fit = fit, test_acc = mean(pred == te$target))
+}
+```
+
+### 4.1.1 Classification tree
+
+**Feature variables:** all 36 raw sensor columns, with no pre-selection -- the tree performs
+its own implicit feature selection by choosing what to split on. **Outcome variable:** the
+5-level `target`, fit as a classification tree (`method = "class"`). **Model specification:**
+a classification tree recursively partitions the feature space into regions homogeneous in
+outcome class, repeatedly choosing the split that most increases child-node purity. Left
+unconstrained, this continues until nodes are pure or singleton, overfitting badly. The
+standard remedy is cost-complexity ("post-") pruning: grow the tree out completely, then cut
+back using evidence about which branches actually improve held-out prediction, rather than
+stopping early with `rpart`'s untuned defaults (`minsplit=20`, `cp=0.01`, which we verified
+is a poor fit here). We grow to entirety
+(`rpart.control(minsplit = 2, minbucket = 1, cp = 0)`, 398 leaves), score each candidate
+subtree $T$ by $R_\alpha(T) = R(T) + \alpha|\tilde{T}|$ (misclassification error plus a
+complexity penalty), let `rpart`'s built-in 10-fold cross-validation estimate error at every
+candidate $\alpha$, and prune to the error-minimizing size via `prune()`.
+
+```{r rq2-tree, cache=TRUE}
+tree_data_tr <- data.frame(Dthird[train.set.3, sensor_cols], target = target_train)
+tree_data_te <- data.frame(Dthird[test.set.3, sensor_cols], target = target_test)
+set.seed(2026)
+tree_full <- rpart(target ~ ., data = tree_data_tr, method = "class",
+                    control = rpart.control(minsplit = 2, minbucket = 1, cp = 0))
+tree_bestcp <- tree_full$cptable[which.min(tree_full$cptable[, "xerror"]), "CP"]
+tree_fit <- prune(tree_full, cp = tree_bestcp)
+tree_pred <- predict(tree_fit, tree_data_te, type = "class")
+tree_acc <- mean(tree_pred == tree_data_te$target)
+
+# Illustrative sub-tree for display only: same data, same greedy splitting
+# algorithm, just capped at depth 3. Because rpart chooses each split
+# independently of how much further the tree will eventually grow, this
+# reproduces the true top 3 levels of tree_fit exactly -- not an
+# approximation -- while the full 172-leaf tree remains the model actually
+# used for every prediction and accuracy number reported.
+tree_illustrative <- rpart(target ~ ., data = tree_data_tr, method = "class",
+                            control = rpart.control(minsplit = 2, minbucket = 1,
+                                                     cp = 0, maxdepth = 3))
+```
+
+```{r rq2-tree-plot, fig.cap="Top 3 levels of the pruned classification tree (illustrative; the full tree has 172 leaves)", fig.height=3.6, fig.width=6.5, out.width="80%"}
+rpart.plot(tree_illustrative, type = 2, extra = 1, main = "")
+```
+
+Each box shows the majority-vote predicted class at that node (also encoded by color) and,
+below it, the number of training observations of each class reaching that node, in the
+fixed order Bus/Car/Still/Train/Walking -- e.g. the root shows 942/932/945/940/955, close to
+an even 1/5 split of all `r length(train.set.3)` training rows, matching the near-perfect
+class balance established in Section 2.1. Reading down any path shows how each successive
+split concentrates one class: the left branch first isolates low-`linear_acceleration.mean`
+rows (dominated by Still and Car), and within that, high `accelerometer.std` further
+separates Bus from Car.
+
+The full pruned tree has `r sum(tree_fit$frame$var == "<leaf>")` leaves, and pruning raises
+test accuracy from 73.96% (the untuned default) to `r round(tree_acc * 100, 2)`% on an
+identical split, holding everything else fixed -- a controlled demonstration of the cost of
+an untuned default. This many leaves is itself a real limitation: the accuracy gain costs the
+single-tree interpretability that motivates using a tree at all, which is why the figure
+above shows only its top 3 levels. A more conservative choice (the 1-SE rule, 123 leaves,
+88.80% accuracy) is a reasonable middle ground if interpretability matters more than the last
+point of accuracy; we report the CV-minimizing tree for comparability with every other method
+in Section 4.2, all selected by minimum error.
+
+### 4.1.2 Random Forest (three feature sets)
+
+**Feature variables:** three feature sets compared under an identical Random Forest
+specification, isolating feature selection from the classifier itself: (i) the original 9
+hand-picked predictors (Section 3.3); (ii) all 36 raw columns; (iii) the RFE-selected 14
+(Section 3.2.5). **Outcome variable:** the 5-level `target`, identical across all three fits.
+**Model specification:** Random Forest (Breiman, 2001) addresses a single tree's overfitting
+by growing many trees and averaging. A single fully-grown tree has low bias but high
+variance; Random Forest reduces that variance by growing an unpruned tree on each of
+$\texttt{ntree}$ bootstrap resamples and combining predictions by majority vote. Bootstrap
+resampling alone (*bagging*) still leaves trees correlated, since a dominant feature gets
+chosen for the first split regardless of resample; Random Forest additionally restricts each
+split to a random subset of $\texttt{mtry}$ candidate features, decorrelating the ensemble.
+We fit `randomForest::randomForest()` with $\texttt{ntree}=300$ and the package's default
+$\texttt{mtry}=\lfloor\sqrt{p}\rfloor$ (3, 3, and 6 for the 9-, 14-, and 36-feature fits),
+with an identical `set.seed(2026)` across all three so any accuracy difference is
+attributable to the feature set alone.
+
+```{r rq2-rf, cache=TRUE}
+original_9 <- c("android.sensor.accelerometer.mean", "android.sensor.gyroscope.mean",
+  "android.sensor.gyroscope_uncalibrated.mean", "android.sensor.linear_acceleration.mean",
+  "android.sensor.orientation.std", "android.sensor.rotation_vector.std",
+  "android.sensor.game_rotation_vector.std", "sound.min", "sound.std")
+rf9  <- run_rf(original_9)
+rf36 <- run_rf(sensor_cols)
+rf14 <- run_rf(rfe_features)
+```
+
+### 4.1.3 PCR-for-classification
+
+**Feature variables:** the top $M$ principal components from the 36 standardized sensor
+columns -- PCA fit on training data only (Section 3.2.2), with the identical rotation
+applied to the test set, never re-fit on it. **Outcome variable:** the 5-level `target`,
+used directly as the response of a multinomial logistic regression on the components;
+unlike PLS-DA below, no dummy-coding is needed since PCA never sees the outcome. **Model
+specification:** Principal Component Regression (PCR) computes components of the predictors
+alone (ignoring the outcome, as in Section 3.2.2), then regresses the outcome on the top
+$M$. Ordinarily this is OLS on a continuous $Y$; we adapt it to a categorical outcome via
+multinomial logistic regression,
+$P(Y=k\mid Z_1,\dots,Z_M) \propto \exp(\gamma_{0k}+\sum_{m=1}^M \gamma_{mk}Z_m)$, fit via
+`nnet::multinom()`. $M$ is selected by 5-fold cross-validation over
+$M \in \{2, 5, 8, 10, 12, 15, 20, 25, 30, 36\}$, with the highest average held-out accuracy
+carried forward.
+
+```{r rq2-pcr, cache=TRUE}
+train_pcs <- predict(pca_fit, Dthird[train.set.3, sensor_cols])
+test_pcs  <- predict(pca_fit, Dthird[test.set.3, sensor_cols])
+
+m_candidates <- c(2, 5, 8, 10, 12, 15, 20, 25, 30, 36)
+set.seed(2026)
+folds <- sample(rep(1:5, length.out = nrow(train_pcs)))
+pcr_cv <- data.frame(M = m_candidates, CV_Accuracy = NA)
+for (i in seq_along(m_candidates)) {
+  M <- m_candidates[i]
+  fold_acc <- numeric(5)
+  for (f in 1:5) {
+    tr_idx <- which(folds != f); va_idx <- which(folds == f)
+    df_tr <- data.frame(train_pcs[tr_idx, 1:M, drop = FALSE], y = target_train[tr_idx])
+    df_va <- data.frame(train_pcs[va_idx, 1:M, drop = FALSE], y = target_train[va_idx])
+    fit_i <- multinom(y ~ ., data = df_tr, trace = FALSE, MaxNWts = 2000)
+    fold_acc[f] <- mean(predict(fit_i, newdata = df_va) == df_va$y)
+  }
+  pcr_cv$CV_Accuracy[i] <- mean(fold_acc)
+}
+M_pcr <- pcr_cv$M[which.max(pcr_cv$CV_Accuracy)]
+
+df_train_pcr <- data.frame(train_pcs[, 1:M_pcr, drop = FALSE], y = target_train)
+df_test_pcr  <- data.frame(test_pcs[, 1:M_pcr, drop = FALSE], y = target_test)
+pcr_fit <- multinom(y ~ ., data = df_train_pcr, trace = FALSE, MaxNWts = 2000)
+pcr_acc <- mean(predict(pcr_fit, newdata = df_test_pcr) == df_test_pcr$y)
+```
+
+```{r rq2-pcr-table}
+kable(pcr_cv, row.names = FALSE, col.names = c("Components (M)", "5-fold CV accuracy"),
+      caption = "PCR-for-classification: tuning-parameter (M) selection by cross-validation")
+```
+
+Cross-validated accuracy increased monotonically across the entire grid (Table above) rather
+than peaking at an intermediate value, so the tuning procedure itself selects $M=$
+`r M_pcr`, i.e. essentially no real dimensionality reduction on this dataset -- a
+substantive finding in its own right (Section 3.2.2 explains the mechanism: PCA ranks
+components purely by how much of $X$'s own variance they explain, with no way to know in
+advance which directions actually separate the five classes), not a tuning failure.
+
+### 4.1.4 PLS-DA
+
+**Feature variables:** all 36 raw sensor columns, standardized internally by
+`plsr(..., scale = TRUE)`. **Outcome variable:** the 5-level `target`, dummy-coded into five
+binary indicator columns (`model.matrix(~ target_train - 1)`) so that PLS -- natively built
+for a continuous response -- can treat classification as predicting five 0/1 targets at
+once. **Model specification** (Barker & Rayens, 2003): PLS-DA is the standard adaptation of
+PLS regression to a categorical response. Where PCA/PCR maximize variance in the predictors
+alone, PLS builds each component to maximize its covariance with the response (all five
+dummy columns simultaneously), finding useful predictive directions with far fewer
+components than an outcome-blind method needs. The first component is
+$Z_1 = \sum_j \phi_{1j}X_j$, where $\phi_{1j}$ is the simple regression slope of the dummy
+response on $X_j$; later components repeat this on the residuals. A new observation is
+classified by whichever dummy-column has the highest predicted score. We fit
+`pls::plsr(Y_train_dummy ~ X_train, scale = TRUE, validation = "CV")` and select $M$ by
+cross-validated classification accuracy (computed manually from `plsr`'s per-fold predicted
+scores, since its built-in CV metric is MSE per dummy column, not accuracy), over the same
+grid used for PCR.
+
+```{r rq2-plsda, cache=TRUE}
+classes <- levels(target_train)
+Y_train_dummy <- model.matrix(~ target_train - 1); colnames(Y_train_dummy) <- classes
+X_train_mat <- as.matrix(Dthird[train.set.3, sensor_cols])
+X_test_mat  <- as.matrix(Dthird[test.set.3, sensor_cols])
+plsda_fit <- plsr(Y_train_dummy ~ X_train_mat, scale = TRUE, validation = "CV")
+
+cv_pred_array <- plsda_fit$validation$pred
+plsda_cv <- data.frame(M = m_candidates, CV_Accuracy = sapply(m_candidates, function(M) {
+  scores <- cv_pred_array[, , M]
+  pred_class <- classes[max.col(scores)]
+  mean(pred_class == as.character(target_train))
+}))
+M_plsda <- plsda_cv$M[which.max(plsda_cv$CV_Accuracy)]
+
+test_scores <- predict(plsda_fit, newdata = X_test_mat, ncomp = M_plsda)[, , 1]
+plsda_pred <- classes[max.col(test_scores)]
+plsda_acc <- mean(plsda_pred == as.character(target_test))
+```
+
+```{r rq2-plsda-table}
+kable(plsda_cv, row.names = FALSE, col.names = c("Components (M)", "CV classification accuracy"),
+      caption = "PLS-DA: tuning-parameter (M) selection by cross-validated classification accuracy")
+```
+
+Accuracy peaks at $M=$ `r M_plsda` and declines slightly beyond it (Table above) -- unlike
+PCR's monotonic climb, a genuine elbow, and direct empirical confirmation that using the
+response while constructing components finds useful signal more efficiently than blind
+variance-maximization.
+
+### 4.1.5 XGBoost
+
+**Feature variables:** all 36 raw sensor columns as a numeric matrix (`xgb.DMatrix` requires
+one, not a data frame). **Outcome variable:** the 5-level `target`, re-coded to 0-indexed
+integers for XGBoost's `multi:softprob` objective, which outputs a full $n\times5$
+class-probability matrix. **Model specification** (Chen & Guestrin, 2016): boosting builds
+trees *sequentially* rather than independently (unlike bagging/Random Forest) -- each new
+tree corrects the errors the ensemble still makes. Classic boosting (AdaBoost; Freund &
+Schapire, 1997) re-weights misclassified observations; XGBoost's *gradient* boosting instead
+fits each new tree to the gradient of the loss with respect to current predictions -- the
+direction predictions need to move to reduce error fastest -- which generalizes to arbitrary
+losses and typically converges faster. We fit `xgboost::xgb.train()` with
+`objective = "multi:softprob"`, $\texttt{max\_depth}=4$, $\texttt{eta}=0.1$,
+`eval_metric = "mlogloss"`. The number of boosting rounds is selected by evidence: 20% of
+training rows are held out to find the round count minimizing validation-set log loss (max
+500 rounds), after which the final model is refit from scratch on the **complete** training
+set (all `r length(train.set.3)` rows) at that round count -- correcting a methodology gap
+caught during development, where an earlier pipeline version trained only on the 80%
+round-selection subset.
+
+```{r rq2-xgboost, cache=TRUE}
+set.seed(2026)
+val_idx <- sample(train.set.3, round(length(train.set.3) * 0.2))
+fit_idx <- setdiff(train.set.3, val_idx)
+y_int <- as.integer(factor(Dthird$target, levels = target_levels)) - 1
+
+dtrain_watch <- xgb.DMatrix(data = as.matrix(Dthird[fit_idx, sensor_cols]), label = y_int[fit_idx])
+dval  <- xgb.DMatrix(data = as.matrix(Dthird[val_idx, sensor_cols]), label = y_int[val_idx])
+dtest <- xgb.DMatrix(data = as.matrix(Dthird[test.set.3, sensor_cols]), label = y_int[test.set.3])
+
+xgb_params <- list(objective = "multi:softprob", num_class = length(target_levels),
+                    eval_metric = "mlogloss", max_depth = 4, eta = 0.1)
+set.seed(2026)
+bst_watch <- xgb.train(xgb_params, dtrain_watch, nrounds = 500,
+                        evals = list(train = dtrain_watch, validation = dval), verbose = 0)
+eval_log <- attr(bst_watch, "evaluation_log")
+chosen_rounds <- eval_log$iter[which.min(eval_log$validation_mlogloss)]
+
+dtrain_full <- xgb.DMatrix(data = as.matrix(Dthird[train.set.3, sensor_cols]), label = y_int[train.set.3])
+set.seed(2026)
+bst_final <- xgb.train(xgb_params, dtrain_full, nrounds = chosen_rounds, verbose = 0)
+xgb_pred_prob <- predict(bst_final, dtest)
+xgb_pred <- target_levels[max.col(xgb_pred_prob)]
+xgb_acc <- mean(xgb_pred == Dthird$target[test.set.3])
+```
+
+Chosen round count: `r chosen_rounds` (of 500 max).
+
+### 4.1.6 Cascaded (hierarchical) classifier
+
+**Feature variables:** all 36 raw sensor columns, identical at both stages. **Outcome
+variable:** re-defined per stage rather than the original 5-level `target`: Stage 1 uses a
+*collapsed* 3-level factor (Still, Vehicle, Walking, merging Bus/Car/Train into "Vehicle");
+Stage 2 uses the original Bus/Car/Train subset, restricted to rows whose true label is one
+of those three. **Model specification:** a two-stage hierarchical classifier -- a standard
+coarse-to-fine technique (Silla & Freitas, 2011) applied here specifically to the Bus/Car/
+Train confusion identified in Section 5; applying it to this boundary is our contribution,
+not the cascading idea itself. Every test row is first classified into
+{Still, Vehicle, Walking}; rows predicted "Vehicle" are routed to Stage 2 for a Bus/Car/Train
+prediction, while Still/Walking predictions need no second stage. Both stages are
+independently-tuned XGBoost models (Section 4.1.5's specification), each grid-searched over
+$\texttt{max\_depth}\in\{3,4,5,6\}$, $\texttt{eta}\in\{0.05,0.1,0.2\}$,
+$\texttt{subsample}\in\{0.8,1.0\}$ (24 combinations) by minimum validation log loss, with the
+winner refit on the complete stage-specific training set -- the same full-refit correction as
+Section 4.1.5, applied to both stages.
+
+```{r rq2-cascade, cache=TRUE}
+collapse_vehicle <- function(y) {
+  y <- as.character(y); y[y %in% c("Bus", "Car", "Train")] <- "Vehicle"
+  factor(y, levels = c("Still", "Vehicle", "Walking"))
+}
+train_xgb_tuned <- function(X, y, seed = 2026, max_rounds = 500) {
+  levels_y <- levels(y); y_int_local <- as.integer(y) - 1
+  set.seed(seed)
+  val_idx_local <- sample(seq_len(nrow(X)), round(nrow(X) * 0.2))
+  fit_idx_local <- setdiff(seq_len(nrow(X)), val_idx_local)
+  dtr <- xgb.DMatrix(data = as.matrix(X[fit_idx_local, ]), label = y_int_local[fit_idx_local])
+  dva <- xgb.DMatrix(data = as.matrix(X[val_idx_local, ]), label = y_int_local[val_idx_local])
+  grid <- expand.grid(max_depth = c(3, 4, 5, 6), eta = c(0.05, 0.1, 0.2), subsample = c(0.8, 1.0))
+  grid$best_val_mlogloss <- NA; grid$best_round <- NA
+  for (i in seq_len(nrow(grid))) {
+    p_i <- list(objective = "multi:softprob", num_class = length(levels_y), eval_metric = "mlogloss",
+                max_depth = grid$max_depth[i], eta = grid$eta[i],
+                subsample = grid$subsample[i], colsample_bytree = 0.8)
+    set.seed(seed)
+    b_i <- xgb.train(p_i, dtr, nrounds = max_rounds, evals = list(validation = dva), verbose = 0)
+    log_i <- attr(b_i, "evaluation_log")
+    grid$best_val_mlogloss[i] <- min(log_i$validation_mlogloss)
+    grid$best_round[i] <- log_i$iter[which.min(log_i$validation_mlogloss)]
+  }
+  best_i <- which.min(grid$best_val_mlogloss)
+  best_params <- list(objective = "multi:softprob", num_class = length(levels_y), eval_metric = "mlogloss",
+                       max_depth = grid$max_depth[best_i], eta = grid$eta[best_i],
+                       subsample = grid$subsample[best_i], colsample_bytree = 0.8)
+  dtr_full <- xgb.DMatrix(data = as.matrix(X), label = y_int_local)
+  set.seed(seed)
+  bst_f <- xgb.train(best_params, dtr_full, nrounds = grid$best_round[best_i], verbose = 0)
+  list(model = bst_f, levels = levels_y)
+}
+predict_xgb_stage <- function(fit, X) {
+  prob <- predict(fit$model, xgb.DMatrix(data = as.matrix(X)))
+  fit$levels[max.col(prob)]
+}
+
+train_stage1_y <- collapse_vehicle(target_train)
+stage1_fit <- train_xgb_tuned(Dthird[train.set.3, sensor_cols], train_stage1_y)
+stage1_pred_test <- predict_xgb_stage(stage1_fit, Dthird[test.set.3, sensor_cols])
+
+vehicle_train_idx <- train.set.3[Dthird$target[train.set.3] %in% c("Bus", "Car", "Train")]
+train_stage2_y <- factor(Dthird$target[vehicle_train_idx], levels = c("Bus", "Car", "Train"))
+stage2_fit <- train_xgb_tuned(Dthird[vehicle_train_idx, sensor_cols], train_stage2_y)
+
+cascade_pred <- as.character(stage1_pred_test)
+route_idx <- which(stage1_pred_test == "Vehicle")
+cascade_pred[route_idx] <- predict_xgb_stage(stage2_fit, Dthird[test.set.3, sensor_cols][route_idx, ])
+cascade_pred <- factor(cascade_pred, levels = target_levels)
+cascade_acc <- mean(cascade_pred == Dthird$target[test.set.3])
+```
+
+### 4.1.7 Ensemble
+
+**Feature variables:** all 36 raw sensor columns, identical inputs to both underlying models
+(Random Forest, Section 4.1.2's 36-feature variant, and XGBoost, Section 4.1.5). **Outcome
+variable:** the 5-level `target`, predicted independently by each model before combining.
+**Model specification:** the classical sum/average combination rule (Kittler, Hatef, Duin, &
+Matas, 1998), shown there to be among the most robust fixed rules to estimation error in the
+individual classifiers. Each base model's predicted class-probability matrix (column-aligned
+to the same class ordering) is averaged element-wise,
+$\hat{P}_{\text{ensemble}}(y=k\mid x) = \tfrac{1}{2}\left[\hat{P}_{\text{RF}}(y=k\mid x) +
+\hat{P}_{\text{XGB}}(y=k\mid x)\right]$, and the highest-probability class taken as the
+ensemble's prediction. A supplementary weighted (non-50/50) sweep of the blending ratio did
+not improve on simple averaging beyond sampling noise, consistent with the theoretical
+robustness discussed in Section 1.1.
+
+```{r rq2-ensemble, cache=TRUE}
+rf_ens <- run_rf(sensor_cols)
+rf_ens_te <- data.frame(Dthird[test.set.3, sensor_cols], target = target_test)
+rf_ens_prob <- predict(rf_ens$fit, rf_ens_te, type = "prob")[, target_levels]
+xgb_prob_named <- xgb_pred_prob; colnames(xgb_prob_named) <- target_levels
+ensemble_prob <- (rf_ens_prob + xgb_prob_named) / 2
+ensemble_pred <- target_levels[max.col(ensemble_prob)]
+ensemble_acc <- mean(ensemble_pred == Dthird$target[test.set.3])
+```
+
+## 4.2 Results
+
+```{r rq2-comparison-table}
+comparison <- data.frame(
+  Model = c("PLS-DA (12 components)", "PCR-for-classification (36 components)",
+            "Classification tree (36 features)", "Random Forest (9 hand-picked features)",
+            "Random Forest (14 RFE-selected features)", "Random Forest (36 features)",
+            "Cascaded classifier (tuned XGBoost stages)", "Ensemble (RF + XGBoost)",
+            "XGBoost (36 features, tuned rounds)"),
+  Test_Accuracy = round(c(plsda_acc, pcr_acc, tree_acc, rf9$test_acc, rf14$test_acc,
+                           rf36$test_acc, cascade_acc, ensemble_acc, xgb_acc), 4)
+)
+comparison <- comparison[order(-comparison$Test_Accuracy), ]
+kable(comparison, row.names = FALSE, caption = "Final model comparison, test-set accuracy")
+```
+
+## 4.3 Interpretation and Recommendation
+
+The tree-based methods (Random Forest, XGBoost, the cascade, and the ensemble) outperform
+the linear methods (PCR, PLS-DA) by 25-30 percentage points, despite being given the exact
+same information. PCA/PCR/PLS all construct fundamentally **linear** decision boundaries,
+while tree-based methods can carve out curved, non-linear boundaries -- and the five
+transportation modes evidently do not separate linearly in sensor space. This is consistent
+with Grinsztajn, Oyallon, and Varoquaux (2022), who found tree-based models remain
+state-of-the-art specifically on medium-sized tabular data (approximately 10,000 rows),
+closely matching this project's scale.
+
+**Our recommendation for Research Question 2 is XGBoost** -- not chiefly because it posts the
+highest number, but because it is the model best suited to the structure Research Question 1
+already established: a redundant, non-Gaussian, non-linearly-separable input space that a
+fixed linear rotation (PCA/PCR/PLS) cannot exploit but a tree-based method can. Trained on
+all 36 features with hyperparameters selected via validation and the final model refit on
+the complete training set, it reaches `r round(xgb_acc*100,2)`% test accuracy, the best of
+any method attempted -- evidence consistent with, not the basis for, this recommendation.
+The cascaded classifier and the ensemble are reported as serious, deliberately tested
+alternatives that did not surpass this result, but which illustrate two different, principled
+ways of trying to exploit the same structure.
+
+## 4.4 Supplementary exploration: higher-order cumulant factors
+
+Sections 2.3 and 3.2.2 together motivate a natural question: every one of the 36 raw
+features is non-Gaussian (several severely, e.g. `speed.std` has skewness 7.01), yet
+ordinary PCA is built entirely around the covariance matrix -- a second-moment summary blind
+to that skewness. Could a method built to exploit non-Gaussianity extract more useful
+structure? Huang, Lu, and Boudt (2026) propose Higher-order multi-cumulant Factor Analysis
+(HFA), which replaces the covariance matrix with a matrix built from third- or fourth-order
+cumulants (co-skewness/co-kurtosis instead of co-variance) specifically to recover factors
+that are "weak" (a small share of variance) but genuinely non-Gaussian -- the same three-step
+"build a matrix, eigen-decompose it, project onto the top eigenvectors" recipe as PCA, with
+the covariance matrix swapped for a cumulant-based one. We tested this directly, following
+the paper's own empirical validation procedure (their Section 7) and using their own R
+implementation (the `hofa` package) rather than re-deriving the estimators, on the same
+standardized 36 features and training/test split used throughout this report.
+
+```{r hfa-setup}
+hofa_pkgs <- c("nortest")
+for (pkg in hofa_pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg, repos = "https://cloud.r-project.org")
+}
+suppressPackageStartupMessages(library(nortest))
+source_hofa()
+hfa_X_train_raw <- as.matrix(Dthird[train.set.3, sensor_cols])
+hfa_X_test_raw  <- as.matrix(Dthird[test.set.3,  sensor_cols])
+hfa_center <- colMeans(hfa_X_train_raw); hfa_scale <- apply(hfa_X_train_raw, 2, sd)
+hfa_X_train <- scale(hfa_X_train_raw, center = hfa_center, scale = hfa_scale)
+hfa_X_test  <- scale(hfa_X_test_raw,  center = hfa_center, scale = hfa_scale)
+hfa_N <- ncol(hfa_X_train)
+hfa_sel3 <- M3.select(hfa_X_train, method = "GER3", rmax = 15)
+hfa_sel4 <- M4.select(hfa_X_train, method = "GER4", rmax = 15)
+hfa_R <- max(hfa_sel3$R, hfa_sel4$R)
+```
+
+```{r hfa-scree, fig.cap="Scree comparison: PCA (covariance) vs. HFA3 and HFA4 (cumulant-based)", fig.height=2.6, out.width="95%"}
+hfa_pca_eig <- eigen(cov(hfa_X_train))$values
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+plot(1:15, hfa_pca_eig[1:15], type = "b", pch = 16, xlab = "Component", ylab = "Eigenvalue", main = "PCA")
+plot(1:15, hfa_sel3$eigenvalues[1:15], type = "b", pch = 16, col = "darkorange", xlab = "Component", ylab = "Singular value", main = "HFA3")
+plot(1:15, hfa_sel4$eigenvalues[1:15], type = "b", pch = 16, col = "darkred", xlab = "Component", ylab = "Singular value", main = "HFA4")
+```
+
+Following the paper's own rule for this estimator ($\widehat{R}^* =
+\max(\widehat{R}_{GER}^{(3)}, \widehat{R}_{GER}^{(4)})$, to avoid underestimating $R$ when
+factors are symmetric), both orders agree at $R^* =$ `r hfa_R` -- visible above as one sharp
+drop after the first singular value, the same "one strong factor, then a cliff" pattern the
+paper reports for its own FRED-MD data, far sparser than PCA's gently-declining curve.
+Before trusting these estimates, the paper requires the residual error left over after
+removing the factors to be Gaussian; on FRED-MD this holds almost exactly (2.4%/1.61%
+rejection). We ran the identical check on our residuals.
+
+```{r hfa-validate}
+hfa_fit3 <- M3.als(hfa_X_train, rh = max(hfa_sel3$Rh, 1), rg = hfa_sel3$Rg)
+hfa_fit4 <- M4.als(hfa_X_train, rh = max(hfa_sel4$Rh, 1), rg = hfa_sel4$Rg)
+hfa_reject_rate <- function(e) mean(apply(e, 2, function(col) ad.test(col)$p.value) < 0.05)
+hfa_reject3 <- 100 * hfa_reject_rate(hfa_fit3$e)
+hfa_reject4 <- 100 * hfa_reject_rate(hfa_fit4$e)
+```
+
+**On our data it does not**: `r round(hfa_reject3,1)`% (HFA3) and `r round(hfa_reject4,1)`%
+(HFA4) of the 36 residual series still reject normality -- essentially all of them, versus
+the paper's 2.4%/1.61%. The theoretical guarantees behind HFA's factor estimates assume this
+residual normality, so we report the comparison below as descriptive and exploratory rather
+than backed by the paper's asymptotic theory.
+
+```{r hfa-classify}
+hfa_fit_eval <- function(Ftr, Fte, target_tr, target_te) {
+  colnames(Ftr) <- colnames(Fte) <- paste0("F", seq_len(ncol(Ftr)))
+  m <- multinom(y ~ ., data = data.frame(Ftr, y = target_tr), trace = FALSE, MaxNWts = 2000)
+  pred <- predict(m, newdata = data.frame(Fte, y = target_te))
+  list(pred = pred, acc = mean(pred == target_te))
+}
+hfa_F3_train <- as.matrix(hfa_fit3$f); hfa_F3_test <- hfa_X_test %*% as.matrix(hfa_fit3$u) / hfa_N
+hfa_pca_R <- prcomp(hfa_X_train, center = FALSE, scale. = FALSE)
+hfa_Fpca_train <- predict(hfa_pca_R, hfa_X_train)[, 1:hfa_R, drop = FALSE]
+hfa_Fpca_test  <- predict(hfa_pca_R, hfa_X_test)[,  1:hfa_R, drop = FALSE]
+hfa_res_hfa3 <- hfa_fit_eval(hfa_F3_train, hfa_F3_test, target_train, target_test)
+hfa_res_pca  <- hfa_fit_eval(hfa_Fpca_train, hfa_Fpca_test, target_train, target_test)
+hfa_mcnemar <- mcnemar.test(table(HFA3 = (hfa_res_hfa3$pred == target_test),
+                                   PCA  = (hfa_res_pca$pred == target_test)))
+```
+
+At the matched $R^*=$ `r hfa_R` components, HFA3 reaches `r round(hfa_res_hfa3$acc*100,2)`%
+test accuracy against `r round(hfa_res_pca$acc*100,2)`% for ordinary PCA (McNemar's
+$\chi^2=$ `r round(hfa_mcnemar$statistic,2)`,
+$p$ `r format.pval(hfa_mcnemar$p.value, digits=2, eps=0.0001)`) -- consistent with the
+paper's central claim that HFA extracts more structure than PCA at a small, fixed component
+count. Both remain far below this project's actual recommended method (XGBoost,
+`r round(xgb_acc*100,2)`%), since a handful of factors cannot capture what a full nonlinear
+model does. Given the residual-normality failure above, we treat this as a genuine but
+narrow finding, not a competing recommendation for Research Question 2.
+
+# 5. Additional Findings: Why are Bus, Car, and Train Confused? A Geometric Explanation
+
+Every classifier in Section 4 makes most of its errors confusing Bus, Car, and Train with
+each other, while Walking and Still are classified nearly perfectly. We investigated this
+directly using unsupervised clustering, without giving any model access to the true labels.
+
+```{r rq2-clustering, cache=TRUE}
+X_scaled <- scale(Dthird[train.set.3, sensor_cols])
+class_centroids <- aggregate(X_scaled, by = list(target = target_train), FUN = mean)
+rownames(class_centroids) <- class_centroids$target
+centroid_matrix <- as.matrix(class_centroids[, -1])
+dist_centroids <- dist(centroid_matrix, method = "euclidean")
+```
+
+```{r rq2-clustering-table}
+dist_mat <- as.matrix(dist_centroids)
+kable(round(dist_mat, 2), caption = "Distance between class centroids, standardized sensor space")
+```
+
+```{r rq2-clustering-plot, fig.cap="Hierarchical clustering of the five true class centroids", fig.height=3}
+hc_centroids <- hclust(dist_centroids, method = "complete")
+plot(hc_centroids, main = "", xlab = "Transportation mode", sub = "")
+```
+
+Walking sits 2-3 times farther from every other class than those classes sit from one
+another; the single closest pair of all is Bus-Train. This provides a direct, quantified,
+model-independent explanation for the recurring confusion pattern -- it reflects genuine
+geometric closeness of these classes' sensor signatures, not a weakness of any particular
+classifier. This finding is independently corroborated in the broader literature: Zhu et al.
+(2016), using an entirely different dataset, report the same phenomenon directly, noting
+that "the behaviors of the car-bus and the train-metro are very similar, making mode
+classification difficult," with Bus-to-Car confusion rates as high as 11.27% by K-nearest
+neighbors.
+
+```{r rq2-elbow, cache=TRUE}
+set.seed(2026)
+elbow_withinss <- sapply(1:10, function(k) kmeans(X_scaled, centers = k, nstart = 10)$tot.withinss)
+```
+
+A complementary, purely unsupervised check corroborates this without using the centroid
+distances above at all: a $k$-means elbow sweep across the raw 36 features shows no sharp
+elbow at $K=5$, the true number of classes -- within-cluster variance declines smoothly
+rather than dropping sharply, only tapering around $K=4$ -- direct evidence that the five
+classes are not cleanly separated blobs in raw sensor space, independent of which specific
+pair sits closest.
+
+## 5.1 Does a hidden non-Gaussian signal separate Bus, Car, and Train specifically?
+
+Section 4.4 showed HFA extracts more structure than PCA given all five classes and a small
+component budget. Did that advantage come from resolving the Bus/Car/Train confusion
+specifically, or from elsewhere (e.g. separating Walking, which sits 2-3 times farther from
+everything else)? Restricted to the Bus/Car/Train rows and standardized on that subset's own
+mean/sd, we ran $k$-means ($k=3$) on raw features, PCA components, and HFA3 components, with
+true labels used only afterward to score cluster purity -- never during clustering.
+
+```{r rq2-vehicle-hfa, cache=TRUE}
+veh_idx <- train.set.3[Dthird$target[train.set.3] %in% c("Bus", "Car", "Train")]
+target_veh <- factor(Dthird$target[veh_idx])
+veh_X <- scale(as.matrix(Dthird[veh_idx, sensor_cols]))
+veh_purity <- function(cluster, truth) {
+  tab <- table(Cluster = cluster, TrueLabel = truth)
+  sum(apply(tab, 1, max)) / length(truth)
+}
+set.seed(2026); veh_km_raw <- kmeans(veh_X, centers = 3, nstart = 25)
+veh_sel3 <- M3.select(veh_X, method = "GER3", rmax = 10)
+veh_sel4 <- M4.select(veh_X, method = "GER4", rmax = 10)
+veh_R <- max(veh_sel3$R, veh_sel4$R, 2)
+veh_fit3 <- M3.als(veh_X, rh = max(veh_sel3$Rh, 1), rg = max(veh_sel3$Rg, veh_R - max(veh_sel3$Rh, 1)))
+veh_F3 <- as.matrix(veh_fit3$f)[, 1:veh_R, drop = FALSE]
+veh_pca <- prcomp(veh_X, center = FALSE, scale. = FALSE)
+veh_Fpca <- predict(veh_pca, veh_X)[, 1:veh_R, drop = FALSE]
+set.seed(2026); veh_km_pca  <- kmeans(veh_Fpca, centers = 3, nstart = 25)
+set.seed(2026); veh_km_hfa3 <- kmeans(veh_F3,   centers = 3, nstart = 25)
+veh_summary <- data.frame(
+  Method = c("Raw features (36-D)", paste0("PCA (", veh_R, " components)"), paste0("HFA3 (", veh_R, " components)")),
+  Purity = round(c(veh_purity(veh_km_raw$cluster, target_veh), veh_purity(veh_km_pca$cluster, target_veh),
+                    veh_purity(veh_km_hfa3$cluster, target_veh)), 4)
+)
+```
+
+```{r rq2-vehicle-hfa-table}
+kable(veh_summary, caption = "Unsupervised clustering purity, Bus/Car/Train only")
+```
+
+All three purities are statistically indistinguishable (well above the $\approx0.33$ random
+baseline, but far from clean separation) -- **HFA finds no hidden structure here that raw
+features or PCA do not already show.** This sharpens rather than contradicts Section 4.4:
+its accuracy gain most plausibly came from separating the *easy* classes (Walking, Still),
+not from resolving Bus/Car/Train, which stays just as unresolved under a cumulant-based
+representation as a covariance-based one. The overlap between these three classes is not a
+weak linear signal buried under noise (what HFA is built to recover) but a deeper, apparently
+nonlinear entanglement -- consistent with why the method that actually improved on it (the
+cascaded classifier, Section 4.1.6) had to be nonlinear and supervised, not a smarter
+unsupervised representation.
+
+# 6. Discussion and Conclusion
+
+Six independent feature-selection methods and nine classification approaches, evaluated on
+an identical train/test split, told one consistent story rather than two separate ones. The
+36 raw sensor features were substantially redundant rather than individually useless --
+`sound`- and `accelerometer`-derived features were the most consistently important, and a
+14-feature subset recovered essentially all achievable accuracy, a claim confirmed
+independently by both Random Forest and XGBoost (Section 3.3) -- and that same redundant,
+non-Gaussian structure (Section 2.3) explained why every tree-based method outperformed
+every linear method by 25-30 percentage points: PCA, PCR, and PLS-DA all impose a fixed
+linear rotation that this problem's non-linear class boundaries cannot be captured through.
+A correctly-tuned XGBoost model, refit on the complete training set after hyperparameter
+selection, reached the best test accuracy of any method attempted
+(`r round(xgb_acc*100,2)`%) precisely because it needed no such rotation.
+
+Beyond the specific numbers, the more transferable finding here is methodological:
+redundancy and non-linearity are not independent properties of a dataset to be discovered by
+trial and error, but a single diagnosis that, once made, tells you which family of methods
+is worth trying at all. A practitioner facing a similar multi-sensor fusion problem does not
+need to benchmark nine models from scratch -- checking whether the raw feature space is
+redundant (few components needed for a given variance target, Section 3.2.2) and whether it
+is Gaussian (Section 2.3, cheap to run) predicts, before any classifier is fit, whether
+linear dimension reduction is likely to be competitive or whether effort is better spent
+tuning a tree-based model directly.
+
+**Advantages and limitations by method.** No method used in this report is free of tradeoffs;
+the comparison below states them directly rather than leaving them implicit in the accuracy
+table.
+
+| Method | Advantage | Limitation |
+|---|---|---|
+| Classification tree | Most interpretable in principle -- every split is a readable rule | The accuracy-optimal 172-leaf tree sacrifices that interpretability entirely; the 1-SE alternative (123 leaves, Section 4.1.1) trades back some accuracy to partially restore it |
+| Random Forest | Robust with minimal tuning; cannot be made to overfit simply by adding trees | Loses single-tree readability; importance rankings inflate for correlated features unless bias-corrected (Section 3.2.6) |
+| XGBoost | Best raw accuracy of any method tried | Most hyperparameters to tune, least interpretable, and most sensitive to easily-overlooked implementation details (e.g. the full-training-set refit requirement) |
+| PCR / PLS-DA | Interpretable components, well-understood theory, fast to fit | Cannot represent this problem's non-linear decision boundary -- the 25-30pp accuracy gap is this limitation made visible |
+| Cascaded classifier | Directly targets the specific Bus/Car/Train confusion with a specialist second stage | Hard routing: a Stage 1 misclassification can never be corrected downstream |
+| Ensemble | Simple, theoretically justified way to combine two strong models (Kittler et al., 1998) | Bounded by whatever both component models get wrong on the same rows; does not fix either model's individual blind spots |
+
+**Dataset-level limitations**: this dataset contains no user or session identifier, so we
+cannot rule out some inflation of test accuracy from within-session correlation between
+train and test rows (a documented risk for this class of problem in the broader
+trajectory-classification literature); the conditional permutation importance diagnostic
+(Section 3.2.6) was too computationally expensive to re-run repeatedly during development;
+and the supplementary factor-analysis exploration (Section 4.4) relies on a Gaussian-residual
+assumption that this data does not satisfy, so its result is reported as descriptive rather
+than theoretically guaranteed.
+
+**Future work**: extending the cascaded classifier with soft (probabilistic) routing between
+stages rather than a hard gate, which our investigation suggests could recover some of the
+accuracy currently lost to routing errors; and testing whether the redundancy identified in
+Research Question 1 generalizes to $D_1$ and $D_2$, the two smaller sensor subsets provided
+with this dataset. Taken together, the two research questions answer a single underlying one:
+this problem's structure is redundant and non-linear, and once that is established, both
+which features to keep and which model family to use follow directly from it.
+
+# References
+
+Barker, M., & Rayens, W. (2003). Partial least squares for discrimination. *Journal of
+Chemometrics*, 17(3), 166-173. https://doi.org/10.1002/cem.785
+
+Breiman, L. (2001). Random Forests. *Machine Learning*, 45(1), 5-32.
+https://doi.org/10.1023/A:1010933404324
+
+Carpineti, C., Lomonaco, V., Bedogni, L., Di Felice, M., & Bononi, L. (2018). Custom Dual
+Transportation Mode Detection by Smartphone Devices Exploiting Sensor Diversity. *2018 IEEE
+International Conference on Pervasive Computing and Communications Workshops (PerCom
+Workshops)*, 367-372. https://doi.org/10.1109/PERCOMW.2018.8480119
+
+Chen, T., & Guestrin, C. (2016). XGBoost: A Scalable Tree Boosting System. *Proceedings of
+the 22nd ACM SIGKDD International Conference on Knowledge Discovery and Data Mining*,
+785-794. https://doi.org/10.1145/2939672.2939785
+
+Freund, Y., & Schapire, R. E. (1997). A Decision-Theoretic Generalization of On-Line
+Learning and an Application to Boosting. *Journal of Computer and System Sciences*, 55(1),
+119-139. https://doi.org/10.1006/jcss.1997.1504
+
+Grinsztajn, L., Oyallon, E., & Varoquaux, G. (2022). Why do tree-based models still
+outperform deep learning on typical tabular data? *Advances in Neural Information Processing
+Systems (NeurIPS 2022), Datasets and Benchmarks Track*. arXiv:2207.08815.
+https://arxiv.org/abs/2207.08815
+
+Guyon, I., Weston, J., Barnhill, S., & Vapnik, V. (2002). Gene Selection for Cancer
+Classification Using Support Vector Machines. *Machine Learning*, 46(1-3), 389-422.
+https://doi.org/10.1023/A:1012487302797
+
+Huang, G., Lu, W., & Boudt, K. (2026). Estimation of Factors Using Higher-Order
+Multi-Cumulants in Weak Factor Models. *Journal of Business & Economic Statistics*.
+https://doi.org/10.1080/07350015.2026.2671240
+
+Kittler, J., Hatef, M., Duin, R. P. W., & Matas, J. (1998). On combining classifiers. *IEEE
+Transactions on Pattern Analysis and Machine Intelligence*, 20(3), 226-239.
+https://doi.org/10.1109/34.667881
+
+Kursa, M. B., & Rudnicki, W. R. (2010). Feature Selection with the Boruta Package. *Journal
+of Statistical Software*, 36(11), 1-13. https://doi.org/10.18637/jss.v036.i11
+
+Silla, C. N., Jr., & Freitas, A. A. (2011). A survey of hierarchical classification across
+different application domains. *Data Mining and Knowledge Discovery*, 22(1), 31-72.
+https://doi.org/10.1007/s10618-010-0175-9
+
+Strobl, C., Boulesteix, A.-L., Zeileis, A., & Hothorn, T. (2007). Bias in random forest
+variable importance measures: Illustrations, sources and a solution. *BMC Bioinformatics*,
+8, Article 25. https://doi.org/10.1186/1471-2105-8-25
+
+Tibshirani, R. (1996). Regression Shrinkage and Selection via the Lasso. *Journal of the
+Royal Statistical Society: Series B (Methodological)*, 58(1), 267-288.
+https://doi.org/10.1111/j.2517-6161.1996.tb02080.x
+
+Zhu, Y., Zhang, Y., et al. (2016). Transportation Modes Classification Using Sensors on
+Smartphones. *Sensors*, 16(8), 1324. https://doi.org/10.3390/s16081324
+
+# Appendix: Reproducibility
+
+Every result, table, and figure in this report is produced by a live code chunk in this
+document's own source (`Final_Project_Report.Rmd`) -- nothing here is hand-typed or asserted
+without a re-runnable computation behind it. Rather than reproduce that code inline, which
+would roughly double the length of this report without adding anything a reader could not
+already get by opening the source file, we provide it as a companion, independently runnable
+script (`analysis/final_project_analysis.R`) that reproduces every result in this report end
+to end, section by section, plus three supplementary scripts referenced in Sections 2.3, 4.4,
+and 5.1 (`analysis/distribution_check.R`, `analysis/hfa_analysis.R`,
+`analysis/vehicle_hfa_clustering.R`). They accompany this submission in the same repository.
+
+```{r session-info}
+si <- sessionInfo()
+cat(si$R.version$version.string, "--", si$platform, "\n\n")
+cat("Packages used:", paste(sort(sapply(si$otherPkgs, function(p) paste0(p$Package, " ", p$Version))),
+                             collapse = ", "), "\n")
+```

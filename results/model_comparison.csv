@@ -1,0 +1,10 @@
+"Model","Test_Accuracy"
+"XGBoost (36 features, tuned rounds, full refit)",0.9729
+"Ensemble (RF + XGBoost, averaged)",0.972
+"Cascaded classifier (tuned XGBoost stages)",0.9652
+"Random Forest (14 RFE-selected features)",0.9542
+"Random Forest (36 features)",0.9517
+"Classification tree (36 features, pruned)",0.8914
+"Random Forest (9 hand-picked features)",0.8601
+"PCR-for-classification (36 components)",0.7277
+"PLS-DA (12 components)",0.6531

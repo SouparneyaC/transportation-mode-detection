@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below, and cite the dataset paper listed under references."
+title: "Detecting Transportation Mode from Smartphone Sensors"
+type: software
+authors:
+  - family-names: Chakrabarti
+    given-names: Souparneya
+version: 1.0.0
+date-released: "2026-11-23"
+license: MIT
+repository-code: "https://github.com/SouparneyaC/transportation-mode-detection"
+abstract: "Which of 36 smartphone-sensor features identify transportation mode, how redundant they are, and which machine-learning method classifies the five modes best, on the US-TMD dataset. STAT 385 team project."
+references:
+  - type: article
+    title: "Custom Dual Transportation Mode Detection by Smartphone Devices Exploiting Sensor Diversity"
+    authors:
+      - family-names: Carpineti
+        given-names: Claudia
+      - family-names: Lomonaco
+        given-names: Vincenzo
+      - family-names: Bedogni
+        given-names: Luca
+      - family-names: Di Felice
+        given-names: Marco
+      - family-names: Bononi
+        given-names: Luciano
+    year: 2018
+    journal: "Proc. of the 14th Workshop on Context and Activity Modeling and Recognition (IEEE COMOREA 2018)"
+    doi: "10.1109/PERCOMW.2018.8480119"
