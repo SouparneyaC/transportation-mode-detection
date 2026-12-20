@@ -1,6 +1,6 @@
 # Detecting Transportation Mode from Smartphone Sensors
 
-Which of a phone's 36 sensor readings tell you whether someone is walking, standing still, or riding a bus, car or train, and which machine-learning method classifies the five modes best. A STAT 385 team project at the University of Illinois Chicago.
+I wanted to know which of a phone's 36 sensor readings tell you whether someone is walking, standing still, or riding a bus, car or train, and which model separates the five best. This was my STAT 385 final project at the University of Illinois Chicago.
 
 [![CI](https://github.com/SouparneyaC/transportation-mode-detection/actions/workflows/ci.yml/badge.svg)](https://github.com/SouparneyaC/transportation-mode-detection/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
@@ -91,7 +91,7 @@ The report is rebuilt with `rmarkdown::render("report/Final_Project_Report.Rmd",
 
 ## Credits
 
-Completed as a two-person STAT 385 team project at the University of Illinois Chicago. This repository was rebuilt by Souparneya Chakrabarti, with Claude, an AI model from Anthropic, as a coding collaborator. To cite the work, use the "Cite this repository" box on GitHub, which reads `CITATION.cff`, and cite the dataset paper listed there.
+STAT 385 final project, University of Illinois Chicago. I rebuilt this repository with Claude (Anthropic) as a coding collaborator. To cite the work, use the "Cite this repository" box on GitHub, which reads `CITATION.cff`, and cite the dataset paper listed there.
 
 ## License
 
